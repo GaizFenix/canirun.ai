@@ -9,16 +9,23 @@
  *    - Fetch /library/{slug}       → description, capabilities, pulls.
  *    - Fetch /library/{slug}/tags  → tag variants with size, params, context, quantization.
  * 3. Write structured JSON to out/ollama_models.json.
- * 4. Compare against src/data/models.ts and report missing models.
+ * 4. Compare against packages/models/src/index.ts and report missing models.
+ *    With --report-file, also write a Markdown report: summary, candidates
+ *    to review, cloud-only models skipped and catalog ids no longer listed.
+ *    It is report-only and fails if no model is found (markup changed).
  *
  * Usage:
  *   pnpm exec tsx scripts/scrape-ollama.ts
  *   pnpm exec tsx scripts/scrape-ollama.ts --limit 10
  *   pnpm exec tsx scripts/scrape-ollama.ts --out src/data/ollama-catalog.json
+ *   pnpm exec tsx scripts/scrape-ollama.ts --report-file out/missing-models.md
  */
 
 import { writeFileSync, mkdirSync, readFileSync, existsSync } from "fs";
 import { join, dirname } from "path";
+import { fileURLToPath } from "url";
+
+const scriptDir = dirname(fileURLToPath(import.meta.url));
 
 const BASE = "https://ollama.com";
 const UA =
@@ -64,6 +71,10 @@ interface OllamaModel {
   blurb: string | null;
   description: string | null;
   updated: string | null;
+  /** Absolute date (YYYY-MM-DD) from the card's "Updated <date>" tooltip. */
+  updated_at: string | null;
+  /** Listed only as a cloud model: no local weights to run. */
+  cloud_only: boolean;
   tags_count: number | null;
   variants: Variant[];
   default_params: string | null;
@@ -128,38 +139,60 @@ function parseSize(text: string): number | null {
 
 // ── Parse search page (HTMX response) ────────────────────
 
+function decodeEntities(text: string): string {
+  return text
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&");
+}
+
+// "December 14, 2026" → "2026-12-14" (null if it does not parse).
+function toIsoDate(text: string): string | null {
+  const time = Date.parse(`${text} UTC`);
+  return Number.isNaN(time) ? null : new Date(time).toISOString().slice(0, 10);
+}
+
 function parseSearchPage(html: string): OllamaModel[] {
   const models: OllamaModel[] = [];
 
-  // Each model is in an <li x-test-model> containing an <a> with model info
-  // Split by x-test-model markers
-  const items = html.split(/x-test-model/);
+  // Each model card is an <a href="/library/{slug}" class="group ...">; the
+  // rest of the class list changes with each redesign, so only "group" is
+  // matched. Splitting on it gives the slug and one chunk per card.
+  const parts = html.split(/<a href="\/library\/([^"#?:]+)" class="group[^"]*">/);
 
-  for (let i = 1; i < items.length; i++) {
-    const item = items[i];
+  for (let i = 1; i < parts.length; i += 2) {
+    const slug = parts[i].trim();
+    const item = (parts[i + 1] || "").split("</a>")[0];
 
-    // Slug from x-test-search-response-title
-    const slugMatch = item.match(
-      /x-test-search-response-title[^>]*>([^<]+)/i
+    // Pulls — exact count in the tooltip, short form in the inner span:
+    // <span title="310,411 downloads">…<span >310.4K</span></span>
+    const pullsMatch = item.match(
+      /title="([\d,]+) (?:downloads?|pulls?)"[\s\S]*?<span\s*>([^<]+)<\/span>/i
     );
-    if (!slugMatch) continue;
-    const slug = slugMatch[1].trim();
-
-    // Pulls
-    const pullsMatch = item.match(/x-test-pull-count[^>]*>([^<]+)/i);
     let pulls: number | null = null;
     let pullsText: string | null = null;
     if (pullsMatch) {
-      const raw = pullsMatch[1].trim();
-      pullsText = raw;
-      pulls = parsePulls(raw);
+      pulls = parseInt(pullsMatch[1].replace(/,/g, ""), 10) || null;
+      pullsText = pullsMatch[2].trim();
     }
 
-    // Blurb — first <p> after the title
-    const blurbMatch = item.match(
-      /<p[^>]*class="[^"]*break-words[^"]*"[^>]*>([^<]+)<\/p>/i
-    );
-    const blurb = blurbMatch ? blurbMatch[1].trim() : null;
+    // Blurb — the card's only paragraph
+    const blurbMatch = item.match(/<p[^>]*>([^<]+)<\/p>/i);
+    const blurb = blurbMatch ? decodeEntities(blurbMatch[1].trim()) : null;
+
+    // Parameter-size chips (hex background), e.g. "9b", "35b-a3b"
+    const sizes: string[] = [];
+    const sizePattern =
+      /<span[^>]*class="[^"]*bg-\[#[0-9a-fA-F]{3,8}\][^"]*"[^>]*>([^<]+)<\/span>/gi;
+    let sm: RegExpExecArray | null;
+    while ((sm = sizePattern.exec(item)) !== null) {
+      sizes.push(sm[1].trim().toLowerCase());
+    }
 
     // Capabilities from colored badge spans
     const capabilities: string[] = [];
@@ -171,27 +204,35 @@ function parseSearchPage(html: string): OllamaModel[] {
       if (CAPABILITY_KEYWORDS.has(cap)) capabilities.push(cap);
     }
 
-    // Tags count
-    const tagsMatch = item.match(/x-test-tag-count[^>]*>([^<]+)/i);
-    const tagsCount = tagsMatch ? parseInt(tagsMatch[1].trim()) || null : null;
+    // Tags count — "<span >8 tags</span>"
+    const tagsMatch = item.match(/<span\s*>(\d+) tags?<\/span>/i);
+    const tagsCount = tagsMatch ? parseInt(tagsMatch[1], 10) || null : null;
 
-    // Updated
-    const updMatch = item.match(/x-test-updated[^>]*>([^<]+)/i);
-    const updated = updMatch ? updMatch[1].trim() : null;
+    // Updated — <span … title="Updated December 14, 2026">1w</span>
+    const updMatch = item.match(/title="Updated ([^"]+)"[^>]*>([^<]*)</i);
+    const updatedAt = updMatch ? toIsoDate(updMatch[1].trim()) : null;
+    const updated = updMatch ? updMatch[2].trim() || updMatch[1].trim() : null;
+
+    const uniqueCaps = [...new Set(capabilities)].sort();
 
     models.push({
       slug,
       name: null,
       pulls,
       pulls_text: pullsText,
-      capabilities: [...new Set(capabilities)].sort(),
+      capabilities: uniqueCaps,
       blurb,
       description: null,
       updated,
+      updated_at: updatedAt,
+      // Cloud-only cards carry the "cloud" badge and no size chip or
+      // download count, since there are no weights to pull.
+      cloud_only: uniqueCaps.includes("cloud") && sizes.length === 0 && pulls === null,
       tags_count: tagsCount,
       variants: [],
       default_params: null,
       default_size: null,
+      available_sizes: sizes,
     });
   }
 
@@ -201,8 +242,8 @@ function parseSearchPage(html: string): OllamaModel[] {
 // ── Parse library page ────────────────────────────────────
 
 function parseLibrary(html: string, model: OllamaModel): void {
-  // Name from x-test-model-name
-  const nameMatch = html.match(/x-test-model-name[^>]*>([^<]+)/i);
+  // Name from the og:title meta tag (more stable than the nested page-body markup)
+  const nameMatch = html.match(/<meta\s+property="og:title"\s+content="([^"]+)"/i);
   if (nameMatch) model.name = nameMatch[1].trim();
 
   // Description from meta
@@ -211,9 +252,11 @@ function parseLibrary(html: string, model: OllamaModel): void {
   );
   if (metaMatch) model.description = metaMatch[1].trim();
 
-  // Pulls from x-test-pull-count
+  // Pulls — value span comes before the "Downloads" label span
   if (!model.pulls) {
-    const pullMatch = html.match(/x-test-pull-count[^>]*>([^<]+)/i);
+    const pullMatch = html.match(
+      /<span\s*>([^<]+)<\/span>\s*<span class="hidden sm:flex">&nbsp;Downloads<\/span>/i
+    );
     if (pullMatch) {
       const raw = pullMatch[1].trim();
       model.pulls_text = raw;
@@ -221,20 +264,23 @@ function parseLibrary(html: string, model: OllamaModel): void {
     }
   }
 
-  // Updated from x-test-updated
+  // Updated — "Updated" label span comes before the value span
   if (!model.updated) {
-    const updMatch = html.match(/x-test-updated[^>]*>([^<]+)/i);
+    const updMatch = html.match(
+      /<span class="hidden sm:flex">Updated&nbsp;<\/span>\s*<span\s*>([^<]+)<\/span>/i
+    );
     if (updMatch) model.updated = updMatch[1].trim();
   }
 
-  // Available parameter sizes from x-test-size spans
+  // Available parameter sizes from the hex-background size chips
   const sizes: string[] = [];
-  const sizePattern = /x-test-size[^>]*>([^<]+)/gi;
+  const sizePattern =
+    /<span[^>]*class="[^"]*bg-\[#[0-9a-fA-F]{3,8}\][^"]*"[^>]*>([^<]+)<\/span>/gi;
   let sm: RegExpExecArray | null;
   while ((sm = sizePattern.exec(html)) !== null) {
     sizes.push(sm[1].trim().toLowerCase());
   }
-  model.available_sizes = sizes;
+  if (sizes.length) model.available_sizes = [...new Set(sizes)];
 
   // Capabilities from colored badge spans
   const caps = new Set(model.capabilities);
@@ -362,7 +408,18 @@ function parseTags(html: string, model: OllamaModel): void {
   const defaultVar =
     variants.find((v) => v.tag.endsWith(":latest")) || variants[0];
   if (defaultVar) {
-    model.default_params = defaultVar.params;
+    // The ":latest" tag name has no size in it, so its own params regex
+    // match is always null — infer it from a sibling variant that shares
+    // the same size in bytes (e.g. an explicit "8b" tag) instead.
+    let params = defaultVar.params;
+    if (!params && defaultVar.size_bytes) {
+      const sibling = variants.find(
+        (v) =>
+          v !== defaultVar && v.params && v.size_bytes === defaultVar.size_bytes
+      );
+      if (sibling) params = sibling.params;
+    }
+    model.default_params = params;
     model.default_size = defaultVar.size_text;
   }
 
@@ -410,6 +467,63 @@ async function pool<T>(
   );
 }
 
+// Days since the model was last updated, for recency filtering and sorting.
+// Uses the absolute date when the card had one; otherwise parses Ollama's
+// relative strings (e.g. "6 days ago", "a day ago", "1mo", "12m", "just now").
+// Returns null when the date is unknown, so callers do not mistake an
+// unparsed date for an old model.
+function daysAgo(model: OllamaModel): number | null {
+  if (model.updated_at) {
+    const time = Date.parse(model.updated_at);
+    if (!Number.isNaN(time)) return Math.max(0, (Date.now() - time) / 86_400_000);
+  }
+  const updated = model.updated;
+  if (!updated) return null;
+  const s = updated.toLowerCase().trim().replace(/^an?\s+/, "1 ");
+  if (["now", "just now", "today"].includes(s)) return 0;
+  if (s === "yesterday") return 1;
+
+  // Long form ("4 months ago") or the short form of the current cards
+  // ("1mo", "12m"). "mo" is listed before "m" so months are not read as minutes.
+  const match = s.match(
+    /^(\d+)\s*(second|minute|hour|day|week|month|year|sec|min|mo|s|m|h|d|w|y)s?(?:\s*ago)?$/
+  );
+  if (!match) return null;
+
+  const n = Number(match[1]);
+  const unit = match[2];
+  const perDay: Record<string, number> = {
+    second: 0,
+    sec: 0,
+    s: 0,
+    minute: 1 / 1440,
+    min: 1 / 1440,
+    m: 1 / 1440,
+    hour: 1 / 24,
+    h: 1 / 24,
+    day: 1,
+    d: 1,
+    week: 7,
+    w: 7,
+    month: 30,
+    mo: 30,
+    year: 365,
+    y: 365,
+  };
+  return unit in perDay ? n * perDay[unit] : null;
+}
+
+// Formats a model's default params for display, flagging that it's just
+// the default when the model has more than one tagged version (since in
+// that case the params shown don't describe every variant).
+function formatParams(model: OllamaModel): string {
+  if (!model.default_params) return "?";
+  const versions = model.tags_count ?? model.variants.length;
+  return versions > 1
+    ? `${model.default_params} params (default)`
+    : `${model.default_params} params`;
+}
+
 // ── Main ──────────────────────────────────────────────────
 
 async function main() {
@@ -418,12 +532,16 @@ async function main() {
   const limit = limitIdx !== -1 ? parseInt(args[limitIdx + 1]) || 0 : 0;
   const outIdx = args.indexOf("--out");
   const outPath = outIdx !== -1 ? args[outIdx + 1] : "out/ollama_models.json";
+  const reportIdx = args.indexOf("--report-file");
+  const reportPath = reportIdx !== -1 ? args[reportIdx + 1] : null;
 
   console.log("🔍 Ultimate Ollama Scraper");
   console.log("=".repeat(60));
 
   // 1. Fetch all search pages using BOTH sorts to catch everything
   const slugMap = new Map<string, OllamaModel>();
+  // Search pages that still failed after retries: the crawl is then partial.
+  const failedPages: string[] = [];
   const sorts = ["popular", "newest"];
 
   for (const sort of sorts) {
@@ -459,6 +577,7 @@ async function main() {
         page++;
       } catch (e: any) {
         console.error(`\n  Failed page ${page} [${sort}]: ${e.message}`);
+        failedPages.push(`${sort} page ${page}: ${e.message}`);
         emptyPages++;
         page++;
       }
@@ -475,6 +594,14 @@ async function main() {
   console.log(
     `\n\n  Discovered ${allModels.length} unique model slugs\n`
   );
+
+  // An empty result means ollama.com changed its markup, not that the
+  // catalog is empty: fail loudly instead of writing an empty catalog.
+  if (allModels.length === 0) {
+    throw new Error(
+      "No models found on ollama.com/search: the page markup probably changed and parseSearchPage needs updating."
+    );
+  }
 
   // 2. Scrape details for each model
   let done = 0;
@@ -532,12 +659,17 @@ async function main() {
     );
   }
 
-  // 6. Check for models missing from models.ts
-  const modelsPath = join(import.meta.dir, "../src/data/models.ts");
+  // 6. Check for models missing from packages/models/src/index.ts
+  const modelsPath = join(scriptDir, "../packages/models/src/index.ts");
+  if (!existsSync(modelsPath) && reportPath) {
+    throw new Error(
+      `Model catalog not found at ${modelsPath}: cannot compare or write ${reportPath}.`
+    );
+  }
   if (existsSync(modelsPath)) {
     const content = readFileSync(modelsPath, "utf-8");
 
-    // Extract all ollamaId values from models.ts
+    // Extract all ollamaId values from the model catalog
     const ollamaIds = new Set<string>();
     const idPattern = /ollamaId:\s*["']([^"']+)["']/g;
     let idMatch: RegExpExecArray | null;
@@ -552,44 +684,51 @@ async function main() {
 
     console.log(`\n  ━━━ Coverage Report ━━━`);
     console.log(
-      `  In models.ts: ${present.length}/${allModels.length} (${Math.round((present.length / allModels.length) * 100)}%)`
+      `  In catalog: ${present.length}/${allModels.length} (${Math.round((present.length / allModels.length) * 100)}%)`
     );
     console.log(`  Missing: ${missing.length} models\n`);
 
+    // Filter to only show interesting models: runnable locally, not
+    // embedding, popular enough to matter (>100K pulls), and recent enough
+    // to be a genuine current release rather than a long-superseded legacy
+    // model (updated within the last year). Sorted newest first.
+    const MIN_PULLS = 100_000;
+    const MAX_AGE_DAYS = 365;
+    const isInteresting = (m: OllamaModel) =>
+      !m.cloud_only &&
+      !m.capabilities.includes("embedding") &&
+      m.pulls !== null &&
+      m.pulls > MIN_PULLS &&
+      (daysAgo(m) ?? 0) <= MAX_AGE_DAYS; // unknown date: keep it in view
+
+    const interestingMissing = missing
+      .filter(isInteresting)
+      .sort((a, b) => (daysAgo(a) ?? Infinity) - (daysAgo(b) ?? Infinity));
+
+    const cloudMissing = missing.filter((m) => m.cloud_only);
+    const boringMissing = missing
+      .filter((m) => !m.cloud_only && !isInteresting(m))
+      .sort((a, b) => (b.pulls || 0) - (a.pulls || 0));
+
     if (missing.length > 0) {
-      // Filter to only show interesting models (not embedding, not tiny)
-      const interestingMissing = missing.filter(
-        (m) =>
-          !m.capabilities.includes("embedding") &&
-          m.pulls !== null &&
-          m.pulls > 500
-      );
-
-      const boringMissing = missing.filter(
-        (m) =>
-          m.capabilities.includes("embedding") ||
-          m.pulls === null ||
-          m.pulls <= 500
-      );
-
       if (interestingMissing.length > 0) {
         console.log(
-          `  🔴 ${interestingMissing.length} INTERESTING models missing (>500 pulls, not embedding):`
+          `  🔴 ${interestingMissing.length} INTERESTING models missing (>${MIN_PULLS.toLocaleString()} pulls, updated within ${MAX_AGE_DAYS} days, local, not embedding, newest first):`
         );
         console.log(
-          `  ${"Slug".padEnd(32)} ${"Pulls".padStart(12)} ${"Params".padEnd(10)} ${"Caps".padEnd(30)} ${"Blurb"}`
+          `  ${"Slug".padEnd(32)} ${"Updated".padEnd(14)} ${"Pulls".padStart(12)} ${"Params".padEnd(20)} ${"Caps".padEnd(30)} ${"Blurb"}`
         );
-        console.log("  " + "─".repeat(110));
+        console.log("  " + "─".repeat(124));
         for (const m of interestingMissing) {
           console.log(
-            `  ${m.slug.padEnd(32)} ${(m.pulls_text || "-").padStart(12)} ${(m.default_params || "?").padEnd(10)} ${(m.capabilities.join(", ") || "-").padEnd(30)} ${(m.blurb || "-").slice(0, 40)}`
+            `  ${m.slug.padEnd(32)} ${(m.updated_at || m.updated || "-").padEnd(14)} ${(m.pulls_text || "-").padStart(12)} ${formatParams(m).padEnd(20)} ${(m.capabilities.join(", ") || "-").padEnd(30)} ${(m.blurb || "-").slice(0, 40)}`
           );
         }
       }
 
       if (boringMissing.length > 0) {
         console.log(
-          `\n  ⚪ ${boringMissing.length} other missing (embedding or low pulls):`
+          `\n  ⚪ ${boringMissing.length} other missing (embedding, low pulls or older than ${MAX_AGE_DAYS} days):`
         );
         for (const m of boringMissing.slice(0, 20)) {
           console.log(
@@ -597,10 +736,173 @@ async function main() {
           );
         }
       }
+
+      if (cloudMissing.length > 0) {
+        console.log(`\n  ☁️  ${cloudMissing.length} cloud-only models skipped`);
+      }
+    }
+
+    // 7. Optional Markdown report (report-only: this never writes AIModel
+    // entries itself, just surfaces candidates for a human to review).
+    if (reportPath) {
+      const report = buildReport({
+        date: data.scraped_at.slice(0, 10),
+        total: allModels.length,
+        local: allModels.filter((m) => !m.cloud_only),
+        present,
+        interestingMissing,
+        boringMissing,
+        cloudMissing,
+        // Only meaningful after a full crawl: with --limit or a failed
+        // search page, ids that are still listed would look removed.
+        staleIds: limit || failedPages.length
+          ? []
+          : [...ollamaIds].filter((id) => !id.includes("/") && !slugMap.has(id)),
+        errors,
+        failedPages,
+        minPulls: MIN_PULLS,
+        maxAgeDays: MAX_AGE_DAYS,
+      });
+      const reportDir = dirname(reportPath);
+      if (reportDir && reportDir !== ".")
+        mkdirSync(reportDir, { recursive: true });
+      writeFileSync(reportPath, report);
+      console.log(`\n  Wrote ${reportPath}`);
     }
   }
 
   console.log("\n  Done!");
 }
 
-main().catch(console.error);
+// ── Markdown report ───────────────────────────────────────
+
+interface ReportInput {
+  date: string;
+  total: number;
+  local: OllamaModel[];
+  present: OllamaModel[];
+  interestingMissing: OllamaModel[];
+  boringMissing: OllamaModel[];
+  cloudMissing: OllamaModel[];
+  /** Catalog ollamaIds (library ones) that ollama.com/search no longer lists. */
+  staleIds: string[];
+  errors: string[];
+  /** Search pages that failed: counts and coverage may be incomplete. */
+  failedPages: string[];
+  minPulls: number;
+  maxAgeDays: number;
+}
+
+// Scraped text is third-party: keep it from adding HTML or breaking tables.
+const cell = (text: string | null | undefined) =>
+  (text || "-")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/\|/g, "\\|")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const modelLink = (m: OllamaModel) =>
+  `[${m.slug.replace(/[[\]\\]/g, "\\$&")}](${BASE}/library/${encodeURIComponent(m.slug)})`;
+
+const modelSizes = (m: OllamaModel) =>
+  m.available_sizes?.length ? m.available_sizes.join(", ") : formatParams(m);
+
+function buildReport(r: ReportInput): string {
+  const localPresent = r.present.filter((m) => !m.cloud_only).length;
+  const pct = r.local.length
+    ? Math.round((localPresent / r.local.length) * 100)
+    : 0;
+  const highlights = [...r.interestingMissing]
+    .sort((a, b) => (b.pulls || 0) - (a.pulls || 0))
+    .slice(0, 5);
+
+  const lines: string[] = [
+    `# Ollama catalog report — ${r.date}`,
+    "",
+    "Report only: nothing here is added to the catalog automatically. Before adding a model to `packages/models/src/index.ts`, check that it comes from its official publisher (see `CONTRIBUTING.md`).",
+    "",
+    "## Summary",
+    "",
+    ...(r.failedPages.length
+      ? [
+          `> **Warning:** ${r.failedPages.length} search pages could not be fetched, so this crawl is incomplete. Counts and coverage may be low, and catalog ids missing from ollama.com are not checked. Run it again.`,
+          "",
+        ]
+      : []),
+    `- **Models on ollama.com:** ${r.total} (${r.local.length} runnable locally, ${r.total - r.local.length} cloud-only).`,
+    `- **Already in the catalog:** ${localPresent} of the ${r.local.length} local models (${pct}%).`,
+    `- **Candidates to review:** ${r.interestingMissing.length} (local, not embedding, more than ${r.minPulls.toLocaleString("en-US")} downloads, updated in the last ${r.maxAgeDays} days).`,
+    `- **Other local models missing:** ${r.boringMissing.length} (embedding, fewer downloads or older).`,
+  ];
+  if (r.staleIds.length)
+    lines.push(
+      `- **Catalog ids not listed on ollama.com:** ${r.staleIds.length} (renamed or removed upstream?).`
+    );
+  if (r.errors.length)
+    lines.push(`- **Scrape errors:** ${r.errors.length} models could not be read in full.`);
+
+  if (highlights.length) {
+    lines.push("", "### Most downloaded candidates", "");
+    for (const m of highlights)
+      lines.push(
+        `- ${modelLink(m)}: ${m.pulls_text || "?"} downloads, updated ${m.updated_at || m.updated || "?"}. ${cell(m.blurb)}`
+      );
+  }
+
+  lines.push("", `## Candidates to review (${r.interestingMissing.length}, newest first)`, "");
+  if (r.interestingMissing.length) {
+    lines.push(
+      "| Model | Updated | Downloads | Sizes | Capabilities | Description |",
+      "|---|---|---:|---|---|---|"
+    );
+    for (const m of r.interestingMissing)
+      lines.push(
+        `| ${modelLink(m)} | ${cell(m.updated_at || m.updated)} | ${cell(m.pulls_text)} | ${cell(modelSizes(m))} | ${cell(m.capabilities.join(", "))} | ${cell(m.blurb)} |`
+      );
+  } else {
+    lines.push("No new candidates.");
+  }
+
+  const details = (title: string, body: string[]) => {
+    lines.push("", "<details>", `<summary>${title}</summary>`, "", ...body, "", "</details>");
+  };
+
+  if (r.boringMissing.length)
+    details(
+      `Other local models missing (${r.boringMissing.length}, most downloaded first)`,
+      r.boringMissing.map(
+        (m) =>
+          `- ${modelLink(m)}: ${m.pulls_text || "?"} downloads, updated ${m.updated_at || m.updated || "?"}${m.capabilities.length ? `, ${m.capabilities.join(", ")}` : ""}`
+      )
+    );
+
+  if (r.cloudMissing.length)
+    details(
+      `Cloud-only models, skipped (${r.cloudMissing.length})`,
+      r.cloudMissing.map((m) => `- ${modelLink(m)}: ${cell(m.blurb)}`)
+    );
+
+  if (r.staleIds.length)
+    details(
+      `Catalog ids not listed on ollama.com (${r.staleIds.length})`,
+      r.staleIds.sort().map((id) => `- \`${id}\``)
+    );
+
+  if (r.failedPages.length)
+    details(
+      `Search pages that failed (${r.failedPages.length})`,
+      r.failedPages.map((e) => `- ${cell(e)}`)
+    );
+
+  if (r.errors.length)
+    details(`Scrape errors (${r.errors.length})`, r.errors.map((e) => `- ${cell(e)}`));
+
+  lines.push("");
+  return lines.join("\n");
+}
+
+main().catch((e) => {
+  console.error(`\n  ✖ ${e instanceof Error ? e.message : e}`);
+  process.exitCode = 1;
+});
